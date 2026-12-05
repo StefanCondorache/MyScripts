@@ -1,6 +1,6 @@
 # Acer Nitro ANV16-42 Mode Button Controller
 
-A hardware-specific mode toggle daemon and state controller built specifically for the **Acer Nitro ANV16-42** (`RX_SKF` motherboard, AMD Ryzen 7 260, BIOS `V1.15`) running Arch Linux with `i3` and the `Licenta` quantitative trading stack.
+A hardware-specific mode toggle daemon and state controller built specifically for the **Acer Nitro ANV16-42** (`RX_SKF` motherboard, AMD Ryzen 7 260, BIOS `V1.15`) running Arch Linux with `i3` and the quantitative trading stack.
 
 > **Hardware Specificity Notice:** This setup relies on raw firmware and ACPI/WMI interfaces unique to the **Acer Nitro ANV16-42 (`RX_SKF`)** chassis and will not work out-of-the-box on other laptops without re-mapping the ACPI bus and event codes. Specifically, the dedicated physical **Mode button** (mounted above `F1`–`F2` with the amber LED bar) bypasses the PS/2 (`i8042`) keyboard matrix and `acer_wmi` input keycodes, instead firing an Embedded Controller interrupt (`GPE 0x0A`) that broadcasts `wmi PNP0C14:00 0x000000bc` over the kernel's `acpi_event` Generic Netlink multicast group (`acpi_mc_group`).
 
@@ -69,8 +69,8 @@ To guarantee `btop` and the admin dashboard spawn directly on their target works
 set $ws1 "1:1 - "
 set $ws2 "2:2 - "
 
-assign [title="^LicentaBtop$"] $ws1
-assign [title="^LicentaDashboard$"] $ws2
+assign [title="^Btop$"] $ws1
+assign [title="^Dashboard$"] $ws2
 ```
 
 *(Note: `/usr/local/bin/nitro-mode` automatically parses `$ws1` and `$ws2` directly from `~/.config/i3/config` at runtime.)*
