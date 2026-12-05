@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TARGET_USER="steppan"
+TARGET_UID="$(id -u "$TARGET_USER")"
+TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+REPO_DIR="$TARGET_HOME/WANTED_REPO"
+DASHBOARD_TITLE="Dashboard"
+BTOP_TITLE="Btop"
+
+WS1_NAME="$(sed -n 's/^[[:space:]]*set[[:space:]]\+\$ws1[[:space:]]\+"\(.*\)".*/\1/p' "$TARGET_HOME/.config/i3/config" 2>/dev/null | head -n1)"
+: "${WS1_NAME:=1}"
+WS2_NAME="$(sed -n 's/^[[:space:]]*set[[:space:]]\+\$ws2[[:space:]]\+"\(.*\)".*/\1/p' "$TARGET_HOME/.config/i3/config" 2>/dev/null | head -n1)"
+: "${WS2_NAME:=2:2 - }"
+
+STATE_DIR="/var/lib/nitro-mode"
+STATE_FILE="$STATE_DIR/state"
+CLOSED_APPS_FILE="$STATE_DIR/closed-apps"
+LOCK_FILE="/run/nitro-mode.lock"
+
+current_state() {
+    if [ -r "$STATE_FILE" ]; then
+        cat "$STATE_FILE"
+    else
+        echo "laptop"
+    fi
+}
+
+if [ "${1:-}" = "status" ]; then
+    echo "Current mode: $(current_state)"
+    exit 0
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+    exec sudo /usr/local/bin/nitro-mode "$@"
+fi
+
+mkdir -p "$STATE_DIR"
+chmod 755 "$STATE_DIR"
+exec 9>"$LOCK_FILE"
+flock -n 9 || exit 0
+
+RUNTIME_DIR="/run/user/$TARGET_UID"
+I3_SOCK="$(ls -t "$RUNTIME_DIR"/i3/ipc-socket.* 2>/dev/null | head -n1 || true)"
+
+run_as_user() {
+    runuser -u "$TARGET_USER" -- env \
+        HOME="$TARGET_HOME" \
+        USER="$TARGET_USER" \
+        XDG_RUNTIME_DIR="$RUNTIME_DIR" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$RUNTIME_DIR/bus" \
+        DISPLAY=":0" \
+        I3SOCK="$I3_SOCK" \
+        "$@" 9>&-
+}
+
+notify_user() {
+    logger -t nitro-mode "$1: $2"
+    run_as_user notify-send -u normal "$1" "$2" >/dev/null 2>&1 || true
+}
+
+SYSTEM_REDUNDANT_UNITS=(
+    bluetooth.service
+    avahi-daemon.service
+    avahi-daemon.socket
+    usbmuxd.service
+    udisks2.service
+    accounts-daemon.service
+    rtkit-daemon.service
+)
+
+USER_REDUNDANT_UNITS=(
+    wireplumber.service
+    pipewire-pulse.service
+    pipewire-pulse.socket
+    pipewire.service
+    pipewire.socket
+    gvfs-udisks2-volume-monitor.service
+    gvfs-mtp-volume-monitor.service
+    gvfs-gphoto2-volume-monitor.service
+    gvfs-afc-volume-monitor.service
+    gvfs-metadata.service
+    gvfs-daemon.service
+)
+
+DB_BACKEND_UNITS=(
+    postgresql.service
+    valkey.service
+    ollama.service
+)
+
+TRADING_USER_UNITS=(
+    quant-live.service
+    quant-jarvis.service
+    quant-nightly.timer
+    quant-news.timer
+    quant-symbol-labels.timer
+)
+
+start_trading_stack() {
+    systemctl start "${DB_BACKEND_UNITS[@]}"
+
+    if ! pgrep -u "$TARGET_USER" -f "python.*-m dashboard" >/dev/null 2>&1; then
+        run_as_user setsid -f kitty --title "$DASHBOARD_TITLE" --directory "$REPO_DIR" "$REPO_DIR/.venv/bin/python" -m dashboard --admin >/dev/null 2>&1 </dev/null
+        if [ -n "$I3_SOCK" ]; then
+            WS2_NAME="$WS2_NAME" DASHBOARD_TITLE="$DASHBOARD_TITLE" I3_SOCK="$I3_SOCK" TARGET_USER="$TARGET_USER" \
+                setsid -f bash -c '
+                    for _ in $(seq 1 20); do
+                        if runuser -u "$TARGET_USER" -- env DISPLAY=:0 I3SOCK="$I3_SOCK" \
+                            i3-msg "[title=\"^${DASHBOARD_TITLE}$\"] move container to workspace \"${WS2_NAME}\"" 2>/dev/null | grep -q "\"success\":true"; then
+                            break
+                        fi
+                        sleep 0.1
+                    done
+                ' >/dev/null 2>&1 </dev/null 9>&-
+        fi
+    fi
+
+    # Start trading services first, then launch btop on workspace 1 once active
+    TARGET_USER="$TARGET_USER" RUNTIME_DIR="$RUNTIME_DIR" I3_SOCK="$I3_SOCK" \
+    WS1_NAME="$WS1_NAME" BTOP_TITLE="$BTOP_TITLE" TRADING_UNITS="${TRADING_USER_UNITS[*]}" \
+        setsid -f bash -c '
+            runuser -u "$TARGET_USER" -- env XDG_RUNTIME_DIR="$RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="unix:path=$RUNTIME_DIR/bus" \
+                systemctl --user start $TRADING_UNITS 2>/dev/null || exit 0
+		sleep 5
+            if command -v btop >/dev/null 2>&1 && ! pgrep -u "$TARGET_USER" -x btop >/dev/null 2>&1; then
+                runuser -u "$TARGET_USER" -- env DISPLAY=:0 XDG_RUNTIME_DIR="$RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="unix:path=$RUNTIME_DIR/bus" \
+			setsid -f kitty --title "$BTOP_TITLE" btop >/dev/null 2>&1 </dev/null
+                if [ -n "$I3_SOCK" ]; then
+                    for _ in $(seq 1 20); do
+                        if runuser -u "$TARGET_USER" -- env DISPLAY=:0 I3SOCK="$I3_SOCK" \
+                            i3-msg "[title=\"^${BTOP_TITLE}$\"] move container to workspace \"${WS1_NAME}\"" 2>/dev/null | grep -q "\"success\":true"; then
+                            break
+                        fi
+                        sleep 0.1
+                    done
+                fi
+            fi
+        ' >/dev/null 2>&1 </dev/null 9>&-
+}
+
+stop_trading_stack() {
+    if [ -n "$I3_SOCK" ]; then
+        run_as_user i3-msg "[title=\"^${DASHBOARD_TITLE}$\"] kill" >/dev/null 2>&1 || true
+        run_as_user i3-msg "[title=\"^${BTOP_TITLE}$\"] kill" >/dev/null 2>&1 || true
+    fi
+    pkill -u "$TARGET_USER" -f "python.*-m dashboard" 2>/dev/null || true
+    pkill -u "$TARGET_USER" -x btop 2>/dev/null || true
+
+    setsid -f bash -c "
+        runuser -u '$TARGET_USER' -- env XDG_RUNTIME_DIR='$RUNTIME_DIR' DBUS_SESSION_BUS_ADDRESS='unix:path=$RUNTIME_DIR/bus' \
+            systemctl --user stop ${TRADING_USER_UNITS[*]} quant-nightly.service quant-news.service 2>/dev/null || true
+        systemctl stop ollama.service valkey.service postgresql.service 2>/dev/null || true
+    " >/dev/null 2>&1 </dev/null 9>&-
+}
+
+enable_minimal_server_os() {
+    : > "$CLOSED_APPS_FILE"
+    for app in brave spotify; do
+        if pgrep -u "$TARGET_USER" -x "$app" >/dev/null 2>&1; then
+            echo "$app" >> "$CLOSED_APPS_FILE"
+            pkill -TERM -u "$TARGET_USER" -x "$app" 2>/dev/null || true
+        fi
+    done
+
+    run_as_user systemctl --user stop --no-block "${USER_REDUNDANT_UNITS[@]}" 2>/dev/null || true
+    systemctl stop --no-block "${SYSTEM_REDUNDANT_UNITS[@]}" 2>/dev/null || true
+    rfkill block bluetooth 2>/dev/null || true
+
+    run_as_user xset s off -dpms >/dev/null 2>&1 || true
+    powerprofilesctl set performance 2>/dev/null || true
+}
+
+restore_desktop_os() {
+    rfkill unblock bluetooth 2>/dev/null || true
+    systemctl start --no-block "${SYSTEM_REDUNDANT_UNITS[@]}" 2>/dev/null || true
+    run_as_user systemctl --user start --no-block "${USER_REDUNDANT_UNITS[@]}" 2>/dev/null || true
+
+    run_as_user xset s on +dpms >/dev/null 2>&1 || true
+    powerprofilesctl set balanced 2>/dev/null || true
+
+    if [ -f "$CLOSED_APPS_FILE" ]; then
+        while IFS= read -r app; do
+            if [ -n "$app" ] && ! pgrep -u "$TARGET_USER" -x "$app" >/dev/null 2>&1; then
+                run_as_user setsid -f "$app" >/dev/null 2>&1 </dev/null
+            fi
+        done < "$CLOSED_APPS_FILE"
+        rm -f "$CLOSED_APPS_FILE"
+    fi
+}
+
+apply_mode() {
+    local prev mode="$1"
+    prev="$(current_state)"
+    case "$mode" in
+        trading)
+            enable_minimal_server_os
+            [ "$prev" = "laptop" ] && start_trading_stack
+            echo "trading" > "$STATE_FILE"
+            chmod 644 "$STATE_FILE"
+            notify_user "Mode: TRADING (Server)" "Minimal Arch OS + quant-live/jarvis + btop on WS 1 + dashboard on WS 2"
+            ;;
+        normal)
+            restore_desktop_os
+            [ "$prev" = "laptop" ] && start_trading_stack
+            echo "normal" > "$STATE_FILE"
+            chmod 644 "$STATE_FILE"
+            notify_user "Mode: NORMAL" "Full laptop desktop restored; trading system still active"
+            ;;
+        laptop)
+            restore_desktop_os
+            stop_trading_stack
+            echo "laptop" > "$STATE_FILE"
+            chmod 644 "$STATE_FILE"
+            notify_user "Mode: LAPTOP" "Full laptop desktop active; trading system stopped"
+            ;;
+        *)
+            echo "Unknown mode: $mode" >&2
+            exit 1
+            ;;
+    esac
+}
+
+CMD="${1:-toggle}"
+case "$CMD" in
+    toggle)
+        case "$(current_state)" in
+            laptop)  apply_mode trading ;;
+            trading) apply_mode normal ;;
+            normal)  apply_mode laptop ;;
+            *)       apply_mode trading ;;
+        esac
+        ;;
+    trading|normal|laptop)
+        apply_mode "$CMD"
+        ;;
+    *)
+        echo "Usage: nitro-mode {toggle|trading|normal|laptop|status}" >&2
+        exit 1
+        ;;
+esac

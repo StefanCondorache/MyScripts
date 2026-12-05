@@ -1,0 +1,1 @@
+steppan ALL=(root) NOPASSWD: /usr/local/bin/nitro-mode

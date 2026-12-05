@@ -1,0 +1,12 @@
+[Unit]
+Description=Acer Nitro Mode Button 3-State Toggle Listener
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nitro-mode-listener.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
