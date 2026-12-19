@@ -1,10 +1,8 @@
 # Acer Nitro ANV16-42 Mode Button Controller
 
-A hardware-specific mode toggle daemon and state controller built specifically for the **Acer Nitro ANV16-42** (`RX_SKF` motherboard, AMD Ryzen 7 260, BIOS `V1.15`) running Arch Linux with `i3` and the quantitative trading stack.
+A hardware-specific mode toggle daemon and state controller built specifically for the **Acer Nitro ANV16-42** (`RX_SKF` motherboard, AMD Ryzen 7 260, BIOS `V1.15`) running Arch Linux with `i3` and the `Licenta` quantitative trading stack.
 
-> **Hardware Specificity Notice:** This setup relies on raw firmware and ACPI/WMI interfaces unique to the **Acer Nitro ANV16-42 (`RX_SKF`)** chassis and will not work out-of-the-box on other laptops without re-mapping the ACPI bus and event codes. Specifically, the dedicated physical **Mode button** (mounted above `F1`–`F2` with the amber LED bar) bypasses the PS/2 (`i8042`) keyboard matrix and `acer_wmi` input keycodes, instead firing an Embedded Controller interrupt (`GPE 0x0A`) that broadcasts `wmi PNP0C14:00 0x000000bc` over the kernel's `acpi_event` Generic Netlink multicast group (`acpi_mc_group`).
-
----
+> **Hardware Specificity Notice:** This setup relies on raw firmware and ACPI/WMI interfaces unique to the **Acer Nitro ANV16-42 (`RX_SKF`)** chassis and will not work out-of-the-box on other laptops without re-mapping the ACPI/WMI event codes. Specifically, the dedicated physical **Mode button** (mounted above `F1`–`F2` with the amber LED bar) bypasses the PS/2 (`i8042`) keyboard matrix and `acer_wmi` input keycodes, instead firing an Embedded Controller interrupt (`GPE 0x0A`) that broadcasts the shared WMI notification `0x000000bc` (`PNP0C14:00`). Because other hotkeys (such as `Fn+F1` mute) also share `0x000000bc`, `/usr/local/bin/nitro-mode-listener.py` attaches a dedicated `tracefs` kprobe instance (`nitro_mode`) to `acer_wmi:acer_wmi_notify` and triggers **only** on `fn=0x7`, `key=0x5` (ignoring `Fn+F1`'s `fn=0x1`, `key=0x4a`).
 
 ## Operating Modes
 
@@ -12,65 +10,33 @@ Pressing the physical Mode button cycles sequentially through three states (`lap
 
 | Mode | Purpose | System & Desktop Overhead | Trading Backends (`postgresql`, `valkey`, `ollama`) | Trading Services (`quant-live`, `quant-jarvis`, timers) | Workspace Layout (`i3`) | Power Profile |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`trading`** | **Server Mode** — minimal OS footprint for live trading | **Stopped** (`brave` and `spotify` closed & saved; `bluetooth`, `avahi`, `usbmuxd`, `udisks2`, `accounts-daemon`, `rtkit`, `pipewire`/`wireplumber`, and `gvfs-*` stopped; DPMS/screen blanking disabled) | **Running** | **Running** | `$ws1`: `kitty` running `btop` (launched 2 s after services start)<br>`$ws2` (`2:2 - `): `kitty` running `python -m dashboard --admin` | `performance` |
-| **`normal`** | **Hybrid Desktop Mode** — full workstation with trading active | **Restored** (desktop daemons, audio, Bluetooth, and previously closed `brave`/`spotify` relaunched; DPMS re-enabled) | **Running** | **Running** | `$ws1`: `btop`<br>`$ws2` (`2:2 - `): admin dashboard | `balanced` |
-| **`laptop`** | **Pure Laptop Mode** — full desktop with zero trading load | **Active** | **Stopped** (frees ~14 GB RAM + VRAM) | **Stopped** (clean flush before DB shutdown) | Dashboard and `btop` closed | `balanced` |
+| **`trading`** | Minimal server mode | Stopped (`brave`, `spotify`, `bluetooth`, `avahi`, `usbmuxd`, `udisks2`, `pipewire`/`wireplumber`, `gvfs-*`, DPMS off) | **Running** | **Running** | `btop` on `$ws1`, `dashboard --admin` on `$ws2` | `performance` |
+| **`normal`** | Full desktop with trading active | **Restored** (audio, Bluetooth, VFS, DPMS, closed apps reopened) | **Running** | **Running** | `btop` on `$ws1`, `dashboard --admin` on `$ws2` | `balanced` |
+| **`laptop`** | Standard laptop use | **Restored** | **Stopped** | **Stopped** | Closed | `balanced` |
 
----
+## Repository Layout
 
-## Installed Files
-
-| File Path | Owner / Mode | Role |
+| Repo Path | Installed System Path | Role |
 | :--- | :--- | :--- |
-| `/usr/local/bin/nitro-mode-listener.py` | `root:root` (`0755`) | Opens a raw `AF_NETLINK` (`NETLINK_GENERIC`) socket subscribed to `acpi_mc_group`, filters for `PNP0C14:00` event `0x000000bc`, applies a 1.5 s debounce window to absorb the 4-packet firmware burst, and calls `/usr/local/bin/nitro-mode toggle`. |
-| `/etc/systemd/system/nitro-mode-listener.service` | `root:root` (`0644`) | Systemd unit running `nitro-mode-listener.py` continuously in the background from boot (`multi-user.target`). |
-| `/usr/local/bin/nitro-mode` | `root:root` (`0755`) | Main 3-state controller managing system services, `steppan`'s user systemd units, `powerprofilesctl`, `rfkill`, `xset`, app state persistence, and `i3` workspace routing (`$ws1` / `$ws2`). |
-| `/etc/sudoers.d/nitro-mode` | `root:root` (`0440`) | Grants `steppan` passwordless execution of `/usr/local/bin/nitro-mode` so CLI calls and `i3` keybindings work without a password prompt. |
-| `/var/lib/nitro-mode/state` | `root:root` (`0644`) | Persists the active mode string (`trading`, `normal`, or `laptop`) across invocations and reboots. |
-| `/var/lib/nitro-mode/closed-apps` | `root:root` (`0644`) | Temporary record of desktop applications (`brave`, `spotify`) closed when entering `trading` mode so they can be restored upon returning to `normal` or `laptop` mode. |
+| `bin/nitro-mode` | `/usr/local/bin/nitro-mode` | Three-state controller managing services, backends, `i3` workspace routing, and state persistence (`/var/lib/nitro-mode/state`) |
+| `bin/nitro-mode-listener.py` | `/usr/local/bin/nitro-mode-listener.py` | Root `tracefs` kprobe daemon hooking `acer_wmi:acer_wmi_notify` for `fn=0x7 key=0x5` (1.5s debounce, isolated `nitro_mode` instance, `os.O_WRONLY \| os.O_APPEND` writes to `kprobe_events`) |
+| `systemd/nitro-mode-listener.service` | `/etc/systemd/system/nitro-mode-listener.service` | Systemd service unit running the listener at boot |
+| `sudoers.d/nitro-mode` | `/etc/sudoers.d/nitro-mode` | Grants passwordless `sudo /usr/local/bin/nitro-mode` to `steppan` |
 
----
+## CLI Usage
 
-## Usage & Management
-
-### Physical Button
-* **Press 1** (from `laptop`): Enters **`trading`** (Server Mode).
-* **Press 2** (from `trading`): Enters **`normal`** (Hybrid Mode).
-* **Press 3** (from `normal`): Enters **`laptop`** (Pure Laptop Mode).
-
-### CLI Commands
 ```bash
-nitro-mode status    # Print the active mode without acquiring the transition lock
-nitro-mode toggle    # Advance to the next mode in the cycle
-nitro-mode trading   # Jump directly to Trading (Server) mode
-nitro-mode normal    # Jump directly to Normal mode
-nitro-mode laptop    # Jump directly to Laptop mode
+nitro-mode status      # Print the current mode (laptop | trading | normal)
+nitro-mode toggle      # Cycle to the next mode
+nitro-mode trading     # Jump directly to trading mode
+nitro-mode normal      # Jump directly to normal mode
+nitro-mode laptop      # Jump directly to laptop mode
 ```
 
-### Logs & Diagnostics
+## Diagnostics
+
 ```bash
-# Check the Netlink button listener daemon
-systemctl status nitro-mode-listener.service
-
-# View mode transition logs
-journalctl -t nitro-mode -n 20 --no-pager
-
-# Check live trading runtime status
-systemctl --user status quant-live.service quant-jarvis.service
+sudo systemctl status nitro-mode-listener.service
+journalctl -u nitro-mode-listener.service -n 20 -f
+journalctl -t nitro-mode -n 10
 ```
-
----
-
-## Optional `i3` Config Integration
-
-To guarantee `btop` and the admin dashboard spawn directly on their target workspaces before mapping on screen, ensure `~/.config/i3/config` includes:
-
-```text
-set $ws1 "1:1 - "
-set $ws2 "2:2 - "
-
-assign [title="^Btop$"] $ws1
-assign [title="^Dashboard$"] $ws2
-```
-
-*(Note: `/usr/local/bin/nitro-mode` automatically parses `$ws1` and `$ws2` directly from `~/.config/i3/config` at runtime.)*
