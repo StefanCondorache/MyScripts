@@ -8,8 +8,9 @@ Text and code go to your editor. Everything else goes to the desktop default.
 
 ## Features
 
-* **MIME-based routing** — Uses `file --mime-type` rather than file extensions, so an extensionless script still opens in the editor and a mislabelled `.txt` image still opens in the image viewer.
+* **MIME-based routing** — Uses `file` rather than file extensions, so an extensionless script still opens in the editor and a mislabelled `.txt` image still opens in the image viewer.
 * **Multiple targets** — Accepts any number of files and directories in a single call, each routed independently.
+* **Visible failures** — If an application exits immediately with an error (for example `xdg-open` finding no handler for a file type), the script reports it instead of failing silently.
 * **Detached launching** — Applications are started with `setsid`, so closing the terminal (or the SSH session) does not kill what you opened.
 * **Configurable editor** — Defaults to `xed`, falls back to `$VISUAL` / `$EDITOR` if it is not installed, and to `xdg-open` if neither is set.
 * **Bare invocation** — Running `smart-open` with no arguments opens the current directory in your file manager.
@@ -69,11 +70,13 @@ Then `o .`, `o config.yml`, `o *.png`.
 
 | MIME type | Opens with |
 | --- | --- |
-| `text/*` | Editor |
-| `*json*`, `*xml*`, `*yaml*`, `*javascript*`, `*x-shellscript*` | Editor |
+| Any content `file` decodes as text (any encoding except binary) | Editor |
 | `inode/x-empty` (empty file) | Editor |
+| `application/pdf`, `application/epub+zip` | `xdg-open` |
 | Directory | `xdg-open` (file manager) |
 | Everything else | `xdg-open` (images, PDFs, video, archives, binaries) |
+
+Text detection is based on the file's content encoding, not its extension, so CSV, TSV, JSON, YAML, XML, logs and source code in any language all go to the editor. Files of unknown encoding, binary files, and anything `file` cannot classify are handed to `xdg-open`.
 
 ---
 
